@@ -73,11 +73,25 @@ app.get('/api/data', async (c) => {
       puellMultiple: puellMultiple.toFixed(2),
       mvrv: mvrv !== null ? mvrv.toFixed(2) : (mvrvRes.err ? `Err: ${mvrvRes.err}` : '--'),
       nupl: nupl !== null ? nupl.toFixed(2) : (nuplRes.err ? `Err: ${nuplRes.err}` : '--'),
-      sopr: sopr !== null ? sopr.toFixed(2) : (soprRes.err ? `Err: ${soprRes.err}` : '--'),
+      sopr: sopr !== null ? sopr.toFixed(3) : (soprRes.err ? `Err: ${soprRes.err}` : '--'),
       cbbi: cbbi !== null ? cbbi : '--',
       piCycleTriggered: evaluation.details.isPiCycleTop,
       altcoinSeasonIndex,
       evaluation,
+      // Raw numerics: the single source of truth for every threshold comparison.
+      // Never re-derive a signal from the rounded display strings above.
+      raw: {
+        rsi: rsi14,
+        ma60Deviation,
+        fearAndGreed,
+        puellMultiple,
+        mvrv,
+        nupl,
+        sopr,
+        cbbi,
+        ma111,
+        ma350
+      },
       timestamp: new Date().toISOString()
     };
 
@@ -104,7 +118,6 @@ app.get('/', (c) => {
         .cyber-card { background: rgba(30, 41, 59, 0.7); border: 1px solid #334155; backdrop-filter: blur(10px); border-radius: 12px; }
         .glow-green { box-shadow: 0 0 15px rgba(34, 197, 94, 0.5); border-color: #22c55e; }
         .glow-red { box-shadow: 0 0 15px rgba(239, 68, 68, 0.5); border-color: #ef4444; }
-        .glow-green { box-shadow: 0 0 15px rgba(34, 197, 94, 0.5); border-color: #22c55e; }
     </style>
 </head>
 <body class="min-h-screen p-6">
@@ -386,6 +399,12 @@ app.get('/', (c) => {
                     return;
                 }
 
+                // Single source of truth: the raw numerics from the backend.
+                // A fallback may refresh a raw value; every threshold is then compared
+                // exactly once, strictly, mirroring src/calc.ts. No signal is ever
+                // derived from the rounded display strings.
+                data.raw = data.raw || {};
+
                 // Client-side CBBI fallback (if Cloudflare Worker was blocked)
                 if (data.cbbi === '--') {
                     try {
@@ -393,15 +412,9 @@ app.get('/', (c) => {
                         const cbbiData = await cbbiRes.json();
                         if (cbbiData && cbbiData.Confidence) {
                             const keys = Object.keys(cbbiData.Confidence);
-                            const lastKey = keys[keys.length - 1];
-                            data.cbbi = Math.round(cbbiData.Confidence[lastKey] * 100);
-                            
-                            // Adjust glowing logic client-side
-                            if (data.cbbi < 15) {
-                                data.evaluation.details.isCbbiBottom = true;
-                            } else if (data.cbbi > 80) {
-                                data.evaluation.details.isCbbiTop = true;
-                            }
+                            const score = Math.round(cbbiData.Confidence[keys[keys.length - 1]] * 100);
+                            data.raw.cbbi = score;
+                            data.cbbi = score;
                         }
                     } catch(e) {
                         console.error('Frontend CBBI fetch failed', e);
@@ -409,56 +422,75 @@ app.get('/', (c) => {
                 }
 
                 // Client-side BGeometrics fallback (if Cloudflare Worker was rate-limited)
-                async function fallbackBGeometrics(key, url, formatter) {
-                    if (data[key] && data[key].toString().startsWith('Err:')) {
-                        try {
-                            const res = await fetch(url);
-                            if (res.ok) {
-                                const list = await res.json();
-                                if (list && list.length > 0) {
-                                    data[key] = formatter(list[list.length - 1]);
-                                }
-                            }
-                        } catch(e) {
-                            console.error('Frontend ' + key + ' fetch failed', e);
+                async function fallbackBGeometrics(key) {
+                    const shown = data[key];
+                    if (!(shown && shown.toString().startsWith('Err:'))) return;
+                    try {
+                        const res = await fetch('https://api.bgeometrics.com/v1/' + key);
+                        if (!res.ok) return;
+                        const list = await res.json();
+                        if (!list || list.length === 0) return;
+                        const latest = list[list.length - 1];
+                        const v = latest[key];
+                        if (typeof v === 'number' && isFinite(v)) {
+                            data.raw[key] = v;
+                            data[key] = key === 'sopr' ? v.toFixed(3) : v.toFixed(2);
                         }
+                    } catch(e) {
+                        console.error('Frontend ' + key + ' fetch failed', e);
                     }
                 }
-                
-                await fallbackBGeometrics('mvrv', 'https://api.bgeometrics.com/v1/mvrv', item => item.mvrv.toFixed(2));
-                await fallbackBGeometrics('nupl', 'https://api.bgeometrics.com/v1/nupl', item => item.nupl.toFixed(2));
-                await fallbackBGeometrics('sopr', 'https://api.bgeometrics.com/v1/sopr', item => item.sopr.toFixed(2));
-                
-                // Re-evaluate counts because frontend fallbacks might have updated the data
-                const eval = data.evaluation;
-                let finalBottomTriggers = 0;
-                let finalTopWarnings = 0;
-                
-                if (parseFloat(data.rsi14) < 35) finalBottomTriggers++;
-                if (parseFloat(data.ma60Deviation) < -15) finalBottomTriggers++;
-                if (parseFloat(data.fearAndGreed) < 30) finalBottomTriggers++;
-                if (parseFloat(data.puellMultiple) < 0.5) finalBottomTriggers++;
-                if (!isNaN(parseFloat(data.mvrv)) && parseFloat(data.mvrv) < 1.0) finalBottomTriggers++;
-                if (!isNaN(parseFloat(data.nupl)) && parseFloat(data.nupl) < 0) finalBottomTriggers++;
-                if (!isNaN(parseFloat(data.sopr)) && parseFloat(data.sopr) < 1.0) finalBottomTriggers++;
-                if (!isNaN(parseFloat(data.cbbi)) && parseFloat(data.cbbi) < 15) finalBottomTriggers++;
-                
-                if (!isNaN(parseFloat(data.mvrv)) && parseFloat(data.mvrv) > 3.7) finalTopWarnings++;
-                if (!isNaN(parseFloat(data.nupl)) && parseFloat(data.nupl) > 0.75) finalTopWarnings++;
-                if (parseFloat(data.fearAndGreed) > 80) finalTopWarnings++;
-                if (parseFloat(data.puellMultiple) > 3.0) finalTopWarnings++;
-                if (!isNaN(parseFloat(data.cbbi)) && parseFloat(data.cbbi) > 80) finalTopWarnings++;
-                if (data.piCycleTriggered) finalTopWarnings++;
 
-                eval.triggers = finalBottomTriggers;
-                eval.topWarnings = finalTopWarnings;
-                if (eval.triggers >= 6) eval.bottomRating = '强力买入';
-                else if (eval.triggers >= 4) eval.bottomRating = '分批定投';
-                else eval.bottomRating = '持币观望';
-                
-                if (eval.topWarnings >= 4) eval.topRating = '极度危险';
-                else if (eval.topWarnings >= 2) eval.topRating = '顶部预警';
-                else eval.topRating = '安全';
+                await fallbackBGeometrics('mvrv');
+                await fallbackBGeometrics('nupl');
+                await fallbackBGeometrics('sopr');
+
+                const r = data.raw;
+                const hasVal = function (v) { return typeof v === 'number' && isFinite(v); };
+                const below = function (v, t) { return hasVal(v) && v < t; };
+                const above = function (v, t) { return hasVal(v) && v > t; };
+
+                const checks = {
+                    rsi: below(r.rsi, 35),
+                    ma: below(r.ma60Deviation, -0.15),
+                    fear: below(r.fearAndGreed, 30),
+                    puell: below(r.puellMultiple, 0.5),
+                    mvrv: below(r.mvrv, 1.0),
+                    nupl: below(r.nupl, 0),
+                    sopr: below(r.sopr, 1.0),
+                    cbbiBottom: below(r.cbbi, 15),
+                    fearTop: above(r.fearAndGreed, 80),
+                    puellTop: above(r.puellMultiple, 3.0),
+                    mvrvTop: above(r.mvrv, 3.7),
+                    nuplTop: above(r.nupl, 0.75),
+                    cbbiTop: above(r.cbbi, 80),
+                    piTop: !!data.piCycleTriggered
+                };
+
+                const eval = data.evaluation || { details: {} };
+                eval.details = Object.assign({}, eval.details, {
+                    isRsiTriggered: checks.rsi,
+                    isMaTriggered: checks.ma,
+                    isFearTriggered: checks.fear,
+                    isFearTop: checks.fearTop,
+                    isPuellTriggered: checks.puell,
+                    isPuellTop: checks.puellTop,
+                    isMvrvTriggered: checks.mvrv,
+                    isMvrvTop: checks.mvrvTop,
+                    isNuplTriggered: checks.nupl,
+                    isNuplTop: checks.nuplTop,
+                    isSoprTriggered: checks.sopr,
+                    isPiCycleTop: checks.piTop,
+                    isCbbiTop: checks.cbbiTop,
+                    isCbbiBottom: checks.cbbiBottom
+                });
+
+                eval.triggers = ['rsi', 'ma', 'fear', 'puell', 'mvrv', 'nupl', 'sopr', 'cbbiBottom']
+                    .filter(function (k) { return checks[k]; }).length;
+                eval.topWarnings = ['fearTop', 'puellTop', 'mvrvTop', 'nuplTop', 'cbbiTop', 'piTop']
+                    .filter(function (k) { return checks[k]; }).length;
+                eval.bottomRating = eval.triggers >= 6 ? '强力买入' : (eval.triggers >= 4 ? '分批定投' : '持币观望');
+                eval.topRating = eval.topWarnings >= 4 ? '极度危险' : (eval.topWarnings >= 2 ? '顶部预警' : '安全');
 
                 document.getElementById('loading').style.display = 'none';
                 document.getElementById('dashboard').classList.remove('hidden');
@@ -488,31 +520,37 @@ app.get('/', (c) => {
                     }
                 }
                 
-                function renderThermometer(id, valStr, min, max, bottomThreshold, topThreshold) {
+                function renderThermometer(id, valStr, min, max, bottomThreshold, topThreshold, isBottomTriggered, isTopTriggered) {
                     const container = document.getElementById(id);
                     if (!container) return;
-                    
+
                     const val = parseFloat(valStr);
                     if (isNaN(val) || (valStr && valStr.toString().startsWith('Err:'))) {
                         container.innerHTML = '';
                         return;
                     }
-                    
-                    let clampedVal = Math.max(min, Math.min(max, val));
-                    let valPercent = ((clampedVal - min) / (max - min)) * 100;
-                    
-                    let bottomPercent = bottomThreshold !== null ? ((bottomThreshold - min) / (max - min)) * 100 : 0;
-                    let topPercent = topThreshold !== null ? ((max - topThreshold) / (max - min)) * 100 : 0;
-                    
-                    let bottomHTML = bottomThreshold !== null ? '<div class="absolute bottom-0 left-0 w-full bg-green-500/30" style="height: ' + bottomPercent + '%"></div>' : '';
-                    let topHTML = topThreshold !== null ? '<div class="absolute top-0 left-0 w-full bg-red-500/30" style="height: ' + topPercent + '%"></div>' : '';
+
+                    const clampPct = function (pct) { return Math.max(0, Math.min(100, pct)); };
+
+                    const clampedVal = Math.max(min, Math.min(max, val));
+                    const valPercent = clampPct(((clampedVal - min) / (max - min)) * 100);
+
+                    const bottomPercent = bottomThreshold !== null ? clampPct(((bottomThreshold - min) / (max - min)) * 100) : 0;
+                    const topPercent = topThreshold !== null ? clampPct(((max - topThreshold) / (max - min)) * 100) : 0;
+
+                    const bottomHTML = bottomThreshold !== null
+                        ? '<div class="absolute bottom-0 left-0 w-full bg-green-500/30" style="height: ' + bottomPercent + '%"></div>'
+                        : '';
+                    const topHTML = topThreshold !== null
+                        ? '<div class="absolute top-0 left-0 w-full bg-red-500/30" style="height: ' + topPercent + '%"></div>'
+                        : '';
 
                     let fillColor = 'from-slate-500 to-slate-400';
-                    if (bottomPercent > 0 && valPercent <= bottomPercent) fillColor = 'from-green-500 to-green-400';
-                    else if (topPercent > 0 && valPercent >= (100 - topPercent)) fillColor = 'from-red-500 to-red-400';
-                    else if (bottomPercent === 0 && topPercent === 0) fillColor = 'from-cyan-500 to-blue-500'; // fallback if no thresholds
+                    if (isBottomTriggered) fillColor = 'from-green-500 to-green-400';
+                    else if (isTopTriggered) fillColor = 'from-red-500 to-red-400';
+                    else if (bottomThreshold === null && topThreshold === null) fillColor = 'from-cyan-500 to-blue-500';
 
-                    container.innerHTML = 
+                    container.innerHTML =
                         '<div class="absolute inset-0 rounded-full overflow-hidden">' +
                             '<!-- Safe Bottom Zone -->' +
                             bottomHTML +
@@ -524,23 +562,6 @@ app.get('/', (c) => {
                         '<!-- Current Value Cursor -->' +
                         '<div class="absolute w-5 h-1.5 bg-white shadow-[0_0_8px_rgba(255,255,255,0.9)] rounded-full z-10 transition-all duration-1000 left-1/2 -translate-x-1/2" style="bottom: ' + valPercent + '%; transform: translate(-50%, 50%);"></div>';
                     container.classList.remove('hidden');
-
-                    const isBottomTriggered = bottomThreshold !== null && val <= bottomThreshold;
-                    const isTopTriggered = topThreshold !== null && val >= topThreshold;
-                    
-                    const valEl = document.getElementById(id.replace('thermo-', 'val-'));
-                    if (valEl) {
-                        valEl.classList.remove('text-green-500', 'text-red-500');
-                        if (isBottomTriggered) valEl.classList.add('text-green-500');
-                        else if (isTopTriggered) valEl.classList.add('text-red-500');
-                    }
-                    
-                    const cardEl = document.getElementById(id.replace('thermo-', 'card-'));
-                    if (cardEl) {
-                        cardEl.classList.remove('glow-green', 'glow-red');
-                        if (isBottomTriggered) cardEl.classList.add('glow-green');
-                        else if (isTopTriggered) cardEl.classList.add('glow-red');
-                    }
                 }
 
                 renderValueOrError('val-rsi', data.rsi14);
@@ -553,19 +574,19 @@ app.get('/', (c) => {
                 renderValueOrError('val-cbbi', data.cbbi);
                 
                 // Render thermometers
-                renderThermometer('thermo-rsi', data.rsi14, 10, 90, 35, null);
-                renderThermometer('thermo-ma', data.ma60Deviation?.replace('%', ''), -30, 30, -15, null);
-                renderThermometer('thermo-fear', data.fearAndGreed, 0, 100, 30, 80);
-                renderThermometer('thermo-puell', data.puellMultiple, 0, 4.0, 0.5, 3.0);
-                renderThermometer('thermo-mvrv', data.mvrv, 0, 5.0, 1.0, 3.7);
-                renderThermometer('thermo-nupl', data.nupl, -0.2, 1.0, 0, 0.75);
-                renderThermometer('thermo-sopr', data.sopr, 0.8, 1.2, 1.0, null);
-                renderThermometer('thermo-cbbi', data.cbbi, 0, 100, 15, 80);
+                renderThermometer('thermo-rsi', data.rsi14, 10, 90, 35, null, checks.rsi, false);
+                renderThermometer('thermo-ma', data.ma60Deviation?.replace('%', ''), -30, 30, -15, null, checks.ma, false);
+                renderThermometer('thermo-fear', data.fearAndGreed, 0, 100, 30, 80, checks.fear, checks.fearTop);
+                renderThermometer('thermo-puell', data.puellMultiple, 0, 4.0, 0.5, 3.0, checks.puell, checks.puellTop);
+                renderThermometer('thermo-mvrv', data.mvrv, 0, 5.0, 1.0, 3.7, checks.mvrv, checks.mvrvTop);
+                renderThermometer('thermo-nupl', data.nupl, -0.2, 1.0, 0, 0.75, checks.nupl, checks.nuplTop);
+                renderThermometer('thermo-sopr', data.sopr, 0.8, 1.2, 1.0, null, checks.sopr, false);
+                renderThermometer('thermo-cbbi', data.cbbi, 0, 100, 15, 80, checks.cbbiBottom, checks.cbbiTop);
 
                 const piEl = document.getElementById('val-pi');
-                if (piEl) piEl.innerText = data.piCycleTriggered ? '⚠️ 危险' : '安全';
-                if (data.piCycleTriggered) {
-                    document.getElementById('val-pi').classList.replace('text-white', 'text-red-500');
+                if (piEl) piEl.innerText = checks.piTop ? '⚠️ 危险' : '安全';
+                if (checks.piTop) {
+                    document.getElementById('val-pi').classList.add('text-red-500');
                     document.getElementById('card-pi').classList.add('glow-red');
                 }
                 
@@ -621,28 +642,31 @@ app.get('/', (c) => {
                     altAction.innerText = '当前为中间震荡区，均衡配置。';
                 }
 
-                // Cards styling
-                const applyGlow = (id, isBottomTriggered, isTopTriggered) => {
+                // Single writer for card glow + value colour, driven by the same checks.
+                const applyGlow = function (id, isBottomTriggered, isTopTriggered) {
                     const el = document.getElementById(id);
-                    if(isBottomTriggered) {
-                        el.classList.add('glow-green');
-                        el.querySelector('.text-2xl').classList.add('text-green-400');
-                    } else if (isTopTriggered) {
-                        el.classList.add('glow-red');
-                        el.querySelector('.text-2xl').classList.add('text-red-500');
-                    } else {
-                        el.querySelector('.text-2xl').classList.add('text-white');
-                    }
+                    if (!el) return;
+
+                    el.classList.remove('glow-green', 'glow-red');
+                    if (isBottomTriggered) el.classList.add('glow-green');
+                    else if (isTopTriggered) el.classList.add('glow-red');
+
+                    const valEl = el.querySelector('[id^="val-"]');
+                    if (!valEl) return;
+                    valEl.classList.remove('text-green-500', 'text-red-500', 'text-white');
+                    if (isBottomTriggered) valEl.classList.add('text-green-500');
+                    else if (isTopTriggered) valEl.classList.add('text-red-500');
+                    else valEl.classList.add('text-white');
                 };
 
-                applyGlow('card-rsi', eval.details.isRsiTriggered, false);
-                applyGlow('card-ma', eval.details.isMaTriggered, false);
-                applyGlow('card-fear', eval.details.isFearTriggered, eval.details.isFearTop);
-                applyGlow('card-puell', eval.details.isPuellTriggered, eval.details.isPuellTop);
-                applyGlow('card-mvrv', eval.details.isMvrvTriggered, eval.details.isMvrvTop);
-                applyGlow('card-nupl', eval.details.isNuplTriggered, eval.details.isNuplTop);
-                applyGlow('card-sopr', eval.details.isSoprTriggered, false);
-                applyGlow('card-cbbi', eval.details.isCbbiBottom, eval.details.isCbbiTop);
+                applyGlow('card-rsi', checks.rsi, false);
+                applyGlow('card-ma', checks.ma, false);
+                applyGlow('card-fear', checks.fear, checks.fearTop);
+                applyGlow('card-puell', checks.puell, checks.puellTop);
+                applyGlow('card-mvrv', checks.mvrv, checks.mvrvTop);
+                applyGlow('card-nupl', checks.nupl, checks.nuplTop);
+                applyGlow('card-sopr', checks.sopr, false);
+                applyGlow('card-cbbi', checks.cbbiBottom, checks.cbbiTop);
 
             } catch(e) {
                 document.getElementById('loading').innerText = '网络错误';
