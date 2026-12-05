@@ -391,7 +391,7 @@ app.get('/', (c) => {
         async function loadData() {
             try {
                 // Add version parameter to bypass old edge cache
-                const res = await fetch('/api/data?v=3.0');
+                const res = await fetch('/api/data?v=3.1');
                 const data = await res.json();
                 
                 if(data.error) {
@@ -404,6 +404,22 @@ app.get('/', (c) => {
                 // exactly once, strictly, mirroring src/calc.ts. No signal is ever
                 // derived from the rounded display strings.
                 data.raw = data.raw || {};
+
+                // Backward compatibility: a payload still served from the 1h edge cache
+                // predates the raw block, so rebuild it from the display values.
+                if (Object.keys(data.raw).length === 0) {
+                    const asPct = function (v) { return parseFloat(String(v).replace('%', '')) / 100; };
+                    data.raw = {
+                        rsi: parseFloat(data.rsi14),
+                        ma60Deviation: asPct(data.ma60Deviation),
+                        fearAndGreed: parseFloat(data.fearAndGreed),
+                        puellMultiple: parseFloat(data.puellMultiple),
+                        mvrv: parseFloat(data.mvrv),
+                        nupl: parseFloat(data.nupl),
+                        sopr: parseFloat(data.sopr),
+                        cbbi: parseFloat(data.cbbi)
+                    };
+                }
 
                 // Client-side CBBI fallback (if Cloudflare Worker was blocked)
                 if (data.cbbi === '--') {
