@@ -64,56 +64,58 @@ export async function fetchAltcoinSeasonIndex(btc90dReturn: number) {
   return Math.round((beatBtcCount / totalCount) * 100);
 }
 
-export async function fetchMvrv(apiKey?: string): Promise<{val: number | null, err: string | null}> {
-  if (!apiKey) return { val: null, err: 'API_KEY Missing' };
+export async function fetchMvrv(apiKey?: string): Promise<{val: number | null, err: string | null, date: string | null}> {
+  if (!apiKey) return { val: null, err: 'API_KEY Missing', date: null };
   try {
     const res = await fetch(`https://api.bgeometrics.com/v1/mvrv?api_key=${apiKey}`);
-    if (!res.ok) return { val: null, err: `HTTP ${res.status}` };
+    if (!res.ok) return { val: null, err: `HTTP ${res.status}`, date: null };
     const data = await res.json() as any[];
     if (data && data.length > 0) {
       const latest = data[data.length - 1];
-      return { val: latest.mvrv as number, err: null };
+      return { val: latest.mvrv as number, err: null, date: (latest.d as string) || null };
     }
   } catch (e: any) {
     console.warn('Failed to fetch MVRV:', e);
-    return { val: null, err: e.message };
+    return { val: null, err: e.message, date: null };
   }
-  return { val: null, err: 'Empty Data' };
+  return { val: null, err: 'Empty Data', date: null };
 }
 
-export async function fetchNupl(apiKey?: string): Promise<{val: number | null, err: string | null}> {
-  if (!apiKey) return { val: null, err: 'API_KEY Missing' };
+export async function fetchNupl(apiKey?: string): Promise<{val: number | null, err: string | null, date: string | null}> {
+  if (!apiKey) return { val: null, err: 'API_KEY Missing', date: null };
   try {
     const res = await fetch(`https://api.bgeometrics.com/v1/nupl?api_key=${apiKey}`);
-    if (!res.ok) return { val: null, err: `HTTP ${res.status}` };
+    if (!res.ok) return { val: null, err: `HTTP ${res.status}`, date: null };
     const data = await res.json() as any[];
     if (data && data.length > 0) {
-      return { val: data[data.length - 1].nupl as number, err: null };
+      const latest = data[data.length - 1];
+      return { val: latest.nupl as number, err: null, date: (latest.d as string) || null };
     }
   } catch (e: any) {
     console.warn('Failed to fetch NUPL:', e);
-    return { val: null, err: e.message };
+    return { val: null, err: e.message, date: null };
   }
-  return { val: null, err: 'Empty Data' };
+  return { val: null, err: 'Empty Data', date: null };
 }
 
-export async function fetchSopr(apiKey?: string): Promise<{val: number | null, err: string | null}> {
-  if (!apiKey) return { val: null, err: 'API_KEY Missing' };
+export async function fetchSopr(apiKey?: string): Promise<{val: number | null, err: string | null, date: string | null}> {
+  if (!apiKey) return { val: null, err: 'API_KEY Missing', date: null };
   try {
     const res = await fetch(`https://api.bgeometrics.com/v1/sopr?api_key=${apiKey}`);
-    if (!res.ok) return { val: null, err: `HTTP ${res.status}` };
+    if (!res.ok) return { val: null, err: `HTTP ${res.status}`, date: null };
     const data = await res.json() as any[];
     if (data && data.length > 0) {
-      return { val: data[data.length - 1].sopr as number, err: null };
+      const latest = data[data.length - 1];
+      return { val: latest.sopr as number, err: null, date: (latest.d as string) || null };
     }
   } catch (e: any) {
     console.warn('Failed to fetch SOPR:', e);
-    return { val: null, err: e.message };
+    return { val: null, err: e.message, date: null };
   }
-  return { val: null, err: 'Empty Data' };
+  return { val: null, err: 'Empty Data', date: null };
 }
 
-export async function fetchCBBI() {
+export async function fetchCBBI(): Promise<{val: number | null, date: string | null}> {
   try {
     const res = await fetch('https://colintalkscrypto.com/cbbi/data/latest.json', {
       headers: { 'User-Agent': 'Mozilla/5.0' }
@@ -124,11 +126,11 @@ export async function fetchCBBI() {
       const keys = Object.keys(data.Confidence);
       if (keys.length > 0) {
         const latestKey = keys[keys.length - 1];
-        return Math.round(data.Confidence[latestKey] * 100);
+        return { val: Math.round(data.Confidence[latestKey] * 100), date: latestKey };
       }
     }
   } catch (e) {
     console.warn('Failed to fetch CBBI:', e);
   }
-  return null;
+  return { val: null, date: null };
 }

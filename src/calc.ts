@@ -1,5 +1,29 @@
+// Rating ladders live here only. They are shipped to the client in the payload,
+// so the dashboard can never disagree with the server about where a level starts.
+export const BOTTOM_LADDER = [
+  { min: 6, label: '强力买入' },
+  { min: 4, label: '分批定投' },
+  { min: 3, label: '开始分批' },
+  { min: 1, label: '保持关注' },
+  { min: 0, label: '持币观望' }
+];
+
+export const TOP_LADDER = [
+  { min: 4, label: '极度危险' },
+  { min: 2, label: '顶部预警' },
+  { min: 0, label: '安全' }
+];
+
+export function rateFromLadder(ladder: Array<{ min: number; label: string }>, count: number): string {
+  for (const step of ladder) {
+    if (count >= step.min) return step.label;
+  }
+  return ladder[ladder.length - 1].label;
+}
+
 export function calculateMA(prices: number[], periods: number): number {
   if (prices.length < periods) return 0;
+
   const slice = prices.slice(prices.length - periods);
   const sum = slice.reduce((a, b) => a + b, 0);
   return sum / periods;
@@ -103,19 +127,8 @@ export function evaluateIndicators(data: {
   const isCbbiBottom = data.cbbi !== null && data.cbbi < 15;
   if (isCbbiBottom) triggers++;
 
-  let bottomRating = "持币观望";
-  if (triggers >= 6) {
-    bottomRating = "强力买入";
-  } else if (triggers >= 4) {
-    bottomRating = "分批定投";
-  }
-
-  let topRating = "安全";
-  if (topWarnings >= 4) {
-    topRating = "极度危险";
-  } else if (topWarnings >= 2) {
-    topRating = "顶部预警";
-  }
+  const bottomRating = rateFromLadder(BOTTOM_LADDER, triggers);
+  const topRating = rateFromLadder(TOP_LADDER, topWarnings);
 
   return {
     triggers,

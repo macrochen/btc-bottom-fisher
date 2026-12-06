@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { fetchMexcKlines, fetchFearAndGreed, fetchCoinGeckoBTC365d, fetchAltcoinSeasonIndex, fetchMvrv, fetchNupl, fetchSopr, fetchCBBI } from './api';
-import { calculateMA, calculateRSI, evaluateIndicators } from './calc';
+import { calculateMA, calculateRSI, evaluateIndicators, BOTTOM_LADDER, TOP_LADDER } from './calc';
 
 const app = new Hono();
 
@@ -10,7 +10,7 @@ app.get('/api/data', async (c) => {
     const bgeometricsKey = env?.BGEOMETRICS_API_KEY || '';
 
     // 1. Fetch data
-    const [btc90d, fearAndGreed, btc365d, mvrvRes, nuplRes, soprRes, cbbi] = await Promise.all([
+    const [btc90d, fearAndGreed, btc365d, mvrvRes, nuplRes, soprRes, cbbiRes] = await Promise.all([
       fetchMexcKlines('BTCUSDT', '1d', 90),
       fetchFearAndGreed(),
       fetchCoinGeckoBTC365d(),
@@ -23,6 +23,17 @@ app.get('/api/data', async (c) => {
     const mvrv = mvrvRes.val;
     const nupl = nuplRes.val;
     const sopr = soprRes.val;
+    const cbbi = cbbiRes.val;
+
+    // On-chain feeds lag behind spot: surface how old the oldest blocking metric is.
+    const onchainDates = [mvrvRes.date, nuplRes.date, soprRes.date]
+      .filter((d): d is string => !!d)
+      .sort();
+    const onchainDate = onchainDates.length > 0 ? onchainDates[onchainDates.length - 1] : null;
+    const onchainDateOldest = onchainDates.length > 0 ? onchainDates[0] : null;
+    const onchainLagDays = onchainDate
+      ? Math.max(0, Math.round((Date.now() - Date.parse(onchainDate + 'T00:00:00Z')) / 86400000))
+      : null;
 
     const currentPrice = btc90d[btc90d.length - 1];
 
@@ -78,6 +89,12 @@ app.get('/api/data', async (c) => {
       piCycleTriggered: evaluation.details.isPiCycleTop,
       altcoinSeasonIndex,
       evaluation,
+      ladder: BOTTOM_LADDER,
+      topLadder: TOP_LADDER,
+      onchainDate,
+      onchainDateOldest,
+      onchainLagDays,
+      cbbiDate: cbbiRes.date,
       // Raw numerics: the single source of truth for every threshold comparison.
       // Never re-derive a signal from the rounded display strings above.
       raw: {
@@ -295,7 +312,7 @@ app.get('/', (c) => {
                 </div>
             </div>
             
-            <div class="text-center text-xs text-slate-500 mb-8">更新时间: <span id="update-time"></span></div>
+            <div class="text-center text-xs text-slate-500 mb-8">更新时间: <span id="update-time"></span><span id="onchain-lag"></span></div>
 
             <!-- Glossary Section -->
             <div class="cyber-card p-6 mt-8 mb-8">
@@ -391,7 +408,7 @@ app.get('/', (c) => {
         async function loadData() {
             try {
                 // Add version parameter to bypass old edge cache
-                const res = await fetch('/api/data?v=3.1');
+                const res = await fetch('/api/data?v=3.2');
                 const data = await res.json();
                 
                 if(data.error) {
@@ -452,6 +469,14 @@ app.get('/', (c) => {
                             data.raw[key] = v;
                             data[key] = key === 'sopr' ? v.toFixed(3) : v.toFixed(2);
                         }
+                        if (latest.d) {
+                            const prev = data.onchainDate;
+                            data.onchainDate = prev && prev > latest.d ? prev : latest.d;
+                            data.onchainDateOldest = data.onchainDateOldest && data.onchainDateOldest < latest.d
+                                ? data.onchainDateOldest : latest.d;
+                            const lagMs = Date.now() - Date.parse(data.onchainDate + 'T00:00:00Z');
+                            if (isFinite(lagMs)) data.onchainLagDays = Math.max(0, Math.round(lagMs / 86400000));
+                        }
                     } catch(e) {
                         console.error('Frontend ' + key + ' fetch failed', e);
                     }
@@ -505,8 +530,6 @@ app.get('/', (c) => {
                     .filter(function (k) { return checks[k]; }).length;
                 eval.topWarnings = ['fearTop', 'puellTop', 'mvrvTop', 'nuplTop', 'cbbiTop', 'piTop']
                     .filter(function (k) { return checks[k]; }).length;
-                eval.bottomRating = eval.triggers >= 6 ? '强力买入' : (eval.triggers >= 4 ? '分批定投' : '持币观望');
-                eval.topRating = eval.topWarnings >= 4 ? '极度危险' : (eval.topWarnings >= 2 ? '顶部预警' : '安全');
 
                 document.getElementById('loading').style.display = 'none';
                 document.getElementById('dashboard').classList.remove('hidden');
@@ -611,42 +634,70 @@ app.get('/', (c) => {
 
 
                 
-                // Bottom Rating
+                // Ratings: the ladder ships from the server, so a level can never
+                // start in one place here and another place in src/calc.ts.
+                const BOTTOM_FALLBACK = [{ min: 6, label: '强力买入' }, { min: 4, label: '分批定投' }, { min: 3, label: '开始分批' }, { min: 1, label: '保持关注' }, { min: 0, label: '持币观望' }];
+                const TOP_FALLBACK = [{ min: 4, label: '极度危险' }, { min: 2, label: '顶部预警' }, { min: 0, label: '安全' }];
+                const bottomLadder = Array.isArray(data.ladder) && data.ladder.length > 0 ? data.ladder : BOTTOM_FALLBACK;
+                const topLadder = Array.isArray(data.topLadder) && data.topLadder.length > 0 ? data.topLadder : TOP_FALLBACK;
+
+                const pickLabel = function (ladder, n) {
+                    for (let i = 0; i < ladder.length; i++) {
+                        if (n >= ladder[i].min) return ladder[i].label;
+                    }
+                    return ladder[ladder.length - 1].label;
+                };
+
+                const BOTTOM_TONE = {
+                    '强力买入': { cls: 'text-green-400', glow: true },
+                    '分批定投': { cls: 'text-yellow-400', glow: true },
+                    '开始分批': { cls: 'text-amber-400', glow: false },
+                    '保持关注': { cls: 'text-slate-300', glow: false },
+                    '持币观望': { cls: 'text-slate-500', glow: false }
+                };
+                const TOP_TONE = {
+                    '极度危险': { cls: 'text-red-600', glow: true },
+                    '顶部预警': { cls: 'text-red-400', glow: true },
+                    '安全': { cls: 'text-green-500', glow: false }
+                };
+
+                eval.bottomRating = pickLabel(bottomLadder, eval.triggers);
+                eval.topRating = pickLabel(topLadder, eval.topWarnings);
+
                 const bRatingEl = document.getElementById('bottom-rating');
                 const bSignalCard = document.getElementById('bottom-signal-card');
-                if (eval.bottomRating === '强力买入') {
-                    bRatingEl.innerText = '强力买入';
-                    bRatingEl.className = "text-4xl font-black mb-4 uppercase text-green-400";
-                    bSignalCard.classList.add('glow-green');
-                } else if (eval.bottomRating === '分批定投') {
-                    bRatingEl.innerText = '分批定投';
-                    bRatingEl.className = "text-4xl font-black mb-4 uppercase text-yellow-400";
-                    bSignalCard.classList.add('glow-green');
-                } else {
-                    bRatingEl.innerText = '持币观望';
-                    bRatingEl.className = "text-4xl font-black mb-4 uppercase text-slate-500";
-                    bSignalCard.classList.remove('glow-green');
-                }
-                
-                // Top Rating
+                const bTone = BOTTOM_TONE[eval.bottomRating] || BOTTOM_TONE['持币观望'];
+                bRatingEl.innerText = eval.bottomRating;
+                bRatingEl.className = 'text-4xl font-black mb-4 uppercase ' + bTone.cls;
+                bSignalCard.classList.remove('glow-green');
+                if (bTone.glow) bSignalCard.classList.add('glow-green');
+
                 const tRatingEl = document.getElementById('top-rating');
                 const tSignalCard = document.getElementById('top-signal-card');
-                if (eval.topRating === '极度危险') {
-                    tRatingEl.innerText = '极度危险';
-                    tRatingEl.className = "text-4xl font-black mb-4 uppercase text-red-600";
-                    tSignalCard.classList.add('glow-red');
-                } else if (eval.topRating === '顶部预警') {
-                    tRatingEl.innerText = '顶部预警';
-                    tRatingEl.className = "text-4xl font-black mb-4 uppercase text-red-400";
-                    tSignalCard.classList.add('glow-red');
-                } else {
-                    tRatingEl.innerText = '安全';
-                    tRatingEl.className = "text-4xl font-black mb-4 uppercase text-green-500";
-                    tSignalCard.classList.remove('glow-red');
-                }
-                
+                const tTone = TOP_TONE[eval.topRating] || TOP_TONE['安全'];
+                tRatingEl.innerText = eval.topRating;
+                tRatingEl.className = 'text-4xl font-black mb-4 uppercase ' + tTone.cls;
+                tSignalCard.classList.remove('glow-red');
+                if (tTone.glow) tSignalCard.classList.add('glow-red');
+
                 document.getElementById('bottom-trigger-count').innerText = eval.triggers + ' / 8 底部指标达标';
                 document.getElementById('top-trigger-count').innerText = eval.topWarnings + ' / 6 逃顶指标触发';
+
+                // On-chain data lag
+                const lagEl = document.getElementById('onchain-lag');
+                if (lagEl && data.onchainDate) {
+                    let lagText = ' ｜ 链上数据截止 ' + data.onchainDate;
+                    if (data.onchainDateOldest && data.onchainDateOldest !== data.onchainDate) {
+                        lagText += '（最早 ' + data.onchainDateOldest + '）';
+                    }
+                    if (typeof data.onchainLagDays === 'number') {
+                        lagText += '，滞后 ' + data.onchainLagDays + ' 天';
+                    }
+                    lagEl.textContent = lagText;
+                    if (typeof data.onchainLagDays === 'number' && data.onchainLagDays > 2) {
+                        lagEl.className = 'text-amber-400';
+                    }
+                }
 
                 // Altcoin logic
                 const altAction = document.getElementById('alt-action');
